@@ -1,0 +1,44 @@
+name: Daily GSC & GA4 Metrics
+
+on:
+  schedule:
+    # UTC 14:00 = 太平洋 06:00 (PST) / 07:00 (PDT) = 北京时间 22:00
+    # 对齐 GA4/GSC 太平洋时区的 T-1 封账日，避免 02:00 UTC 日期错位
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+    inputs:
+      backfill_days:
+        description: "一次性历史补数天数（留空或填 1 为日常增量）"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-metrics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install google-auth google-auth-oauthlib google-api-python-client google-analytics-data
+
+      - name: Run metrics collector
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          SITES_CONFIG_JSON: ${{ secrets.SITES_CONFIG_JSON }}
+          BACKFILL_DAYS: ${{ github.event.inputs.backfill_days || '1' }}
+        run: python fetch_metrics.py

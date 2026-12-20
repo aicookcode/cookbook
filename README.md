@@ -16,7 +16,7 @@ cookbook/
 
 | 日期 | 文章标题 | 目录 |
 | --- | --- | --- |
-| - | 待更新 | - |
+| 2026-12-20 | [GSC 与 GA4 自动化监控：GitHub Actions + Google Sheets 实战](https://aicookcode.com/articles/gsc-ga4-automation/) | 2026-12-gsc-ga4-automation |
 
 ## 使用说明
 
