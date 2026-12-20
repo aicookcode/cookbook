@@ -12,6 +12,8 @@ cookbook/
 └── README.md               # 仓库说明与文章索引
 ```
 
+> 如果需要下载某个子文件夹，可直接在 [downloadgit](https://downgit.github.io/#/home) 输入对应的文件夹地址下载。
+
 ## 文章索引
 
 | 日期 | 文章标题 | 目录 |

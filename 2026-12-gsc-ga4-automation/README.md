@@ -1,13 +1,15 @@
-# GSC & GA4 自动每日监控模板仓库（GitHub Actions + Google Sheets）
+# GSC & GA4 自动每日监控模板（GitHub Actions + Google Sheets）
 
 零服务器成本、全托管、幂等覆盖更新的多站点 **Google Search Console (GSC) + Google Analytics 4 (GA4)** 每日数据采集模板。
 
 > 配套详细实战教程与踩坑复盘：[`https://aicookcode.com/articles/gsc-ga4-automation/`](https://aicookcode.com/articles/gsc-ga4-automation/)
+>
+> **单独下载本目录**：可直接在 [downloadgit](https://downgit.github.io/#/home) 输入本目录地址 `https://github.com/aicookcode/cookbook/tree/main/2026-12-gsc-ga4-automation` 下载。
 
 ## 安全提醒（必读）
 
-- **本模板仓库（Public）**：仅用于分享脱敏后的脚本与工作流结构，**切勿**在此提交任何真实域名、密钥、Refresh Token 或业务数据。
-- **你的实际运行仓库（Private）**：使用本模板创建 **Private Repository**（私有仓库），并在 GitHub Secrets 中配置以下 5 个密钥。
+- **本目录（Public）**：仅用于分享脱敏后的脚本与工作流结构，**切勿**在此提交任何真实域名、密钥、Refresh Token 或业务数据。
+- **你的实际运行仓库（Private）**：复制本目录内容到你自己的 **Private Repository**（私有仓库）根目录，并在 GitHub Secrets 中配置以下 5 个密钥。
 
 ## 目录结构
 
@@ -21,7 +23,7 @@
 
 ## 快速开始
 
-1. **创建私有仓库**：点击 **Use this template** 或复制文件到你自己的 **Private Repo**。
+1. **创建私有仓库并上传文件**：新建一个 **Private Repo**（私有仓库），通过上方的 [downloadgit](https://downgit.github.io/#/home) 单独下载本目录（或直接克隆本仓库后取出该目录），将目录内的**全部文件（含隐藏的 `.github/` 文件夹）**推送到你私有仓库的**根目录**下。
 2. **签发正式版 OAuth Refresh Token**：
    - 在 Google Cloud Console 的 **Google Auth Platform → Branding** 填写首页、隐私政策与 Authorized domains，在 **Audience** 页面将应用切至 **`In production`**（个人自用**无需**点 Submit for verification）。
    - 使用 `access_type="offline"` 与 `prompt="consent"` 重新签发包含以下 3 个 Scope 的专属 Refresh Token：
