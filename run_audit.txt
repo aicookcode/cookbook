@@ -1,0 +1,619 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { chromium } from 'playwright';
+import lighthouse from 'lighthouse';
+import { launch as launchChrome } from 'chrome-launcher';
+
+function parseArgs(argv) {
+  const args = { mode: 'daily', out: 'output', sites: 'sites.json', site: (process.env.ONLY_SITE || 'all').trim() };
+  for (const raw of argv.slice(2)) {
+    if (raw.startsWith('--mode=')) args.mode = raw.slice(7).trim();
+    else if (raw.startsWith('--out=')) args.out = raw.slice(6).trim();
+    else if (raw.startsWith('--sites=')) args.sites = raw.slice(8).trim();
+    else if (raw.startsWith('--site=')) args.site = raw.slice(7).trim();
+  }
+  if (!['daily', 'full'].includes(args.mode)) throw new Error(`Invalid --mode "${args.mode}"`);
+  return args;
+}
+
+const normalizeHost = (h) => h.toLowerCase().replace(/^www\./, '');
+const NON_HTML_EXT_RE = /\.(xml|rss|atom|json|txt|pdf|jpg|jpeg|png|gif|webp|svg|ico|woff2?|mp3|wav|mp4|zip)(\?|$)/i;
+const BENIGN_ABORT_MEDIA_RE = /\.(wav|mp3|ogg|m4a|mp4|webm|woff2?)(\?|$)/i;
+const SKIP_SCHEME_RE = /^(mailto:|tel:|javascript:|data:|blob:|#)/i;
+const GO_SHORTLINK_RE = /\/go\/[^/?#]+/i;
+const BROWSER_LINK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const RETRY_GET_STATUSES = new Set([400, 403, 404, 405, 406, 501]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function isSameSite(candidate, base) {
+  try {
+    const a = new URL(candidate), b = new URL(base);
+    return (a.protocol === 'http:' || a.protocol === 'https:') && normalizeHost(a.hostname) === normalizeHost(b.hostname);
+  } catch { return false; }
+}
+
+function normalizeUrl(raw, base) {
+  if (!raw || SKIP_SCHEME_RE.test(raw.trim())) return null;
+  try {
+    const u = new URL(raw, base);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    u.hash = '';
+    if (u.pathname.length > 1 && u.pathname.endsWith('/')) u.pathname = u.pathname.slice(0, -1);
+    return u.toString();
+  } catch { return null; }
+}
+
+function urlToSlug(raw) {
+  const u = new URL(raw);
+  const s = (u.pathname + u.search).replace(/^\/+|\/+$/g, '').replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/_+/g, '_').slice(0, 100);
+  return s || 'home';
+}
+
+function isBlockedHost(raw, blocked) {
+  try {
+    const h = new URL(raw).hostname.toLowerCase();
+    return blocked.some((b) => h === b || h.endsWith(`.${b}`));
+  } catch { return false; }
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try { return await fetch(url, { redirect: 'follow', ...options, signal: ctrl.signal }); }
+  finally { clearTimeout(t); }
+}
+
+const xmlBlocks = (xml, tag) => Array.from(xml.matchAll(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`, 'gi')), (m) => m[1]);
+const xmlTag = (blk, tag) => {
+  const m = blk.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`, 'i'));
+  return m ? m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim() : null;
+};
+
+async function discoverSitemaps(site, defaults) {
+  const visited = new Set(), found = new Map();
+  const queue = (site.sitemaps || ['/sitemap.xml']).map((s) => new URL(s, site.url).toString());
+  while (queue.length && visited.size < 12) {
+    const smUrl = queue.shift();
+    if (visited.has(smUrl)) continue;
+    visited.add(smUrl);
+    try {
+      const res = await fetchWithTimeout(smUrl, { headers: { 'User-Agent': defaults.userAgent } }, defaults.requestTimeoutMs);
+      if (!res.ok) continue;
+      const xml = await res.text();
+      if (!xml.includes('<')) continue;
+      for (const blk of xmlBlocks(xml, 'sitemap')) {
+        const loc = xmlTag(blk, 'loc');
+        if (loc && isSameSite(loc, site.url) && !visited.has(loc) && queue.length < 10) queue.push(loc);
+      }
+      for (const blk of xmlBlocks(xml, 'url')) {
+        const loc = xmlTag(blk, 'loc');
+        if (!loc || !isSameSite(loc, site.url)) continue;
+        const norm = normalizeUrl(loc, site.url);
+        if (!norm) continue;
+        const lastmod = xmlTag(blk, 'lastmod');
+        const prev = found.get(norm);
+        if (!prev || (lastmod && (!prev.lastmod || lastmod > prev.lastmod))) {
+          found.set(norm, { url: norm, lastmod: lastmod || null, source: prev?.source === 'nav' ? 'sitemap+nav' : 'sitemap' });
+        }
+      }
+    } catch { /* non-fatal */ }
+  }
+  return found;
+}
+
+const secHeaders = (h) => ({
+  strictTransportSecurity: h['strict-transport-security'] || null,
+  contentSecurityPolicy: h['content-security-policy'] || null,
+  contentSecurityPolicyReportOnly: h['content-security-policy-report-only'] || null,
+  xContentTypeOptions: h['x-content-type-options'] || null,
+  xFrameOptions: h['x-frame-options'] || null,
+  referrerPolicy: h['referrer-policy'] || null,
+});
+
+async function runPool(items, limit, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); }
+  }));
+  return out;
+}
+
+async function newAuditedContext(browser, viewport, defaults, isMobile = false) {
+  const blockedUrls = new Set();
+  const ctx = await browser.newContext({ viewport, isMobile, hasTouch: isMobile, userAgent: defaults.userAgent });
+  await ctx.route('**/*', (route) => {
+    const reqUrl = route.request().url();
+    if (isBlockedHost(reqUrl, defaults.blockedHosts)) {
+      blockedUrls.add(reqUrl);
+      return route.abort();
+    }
+    return route.continue();
+  });
+  return { ctx, blockedUrls };
+}
+
+async function scrollAndSettle(page) {
+  try {
+    await page.evaluate(async () => {
+      const step = 700;
+      const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+      const maxSteps = 28;
+      let y = 0;
+      for (let i = 0; i < maxSteps; i++) {
+        const maxH = Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0);
+        window.scrollTo(0, y);
+        await delay(180);
+        if (y + window.innerHeight >= maxH) break;
+        y += step;
+      }
+      const pending = Array.from(document.querySelectorAll('img')).filter((img) => {
+        const src = img.currentSrc || img.getAttribute('src') || '';
+        return src && !src.startsWith('data:') && !src.startsWith('blob:') && !img.complete;
+      });
+      if (pending.length) {
+        await Promise.race([
+          Promise.all(pending.map((img) => new Promise((res) => {
+            img.addEventListener('load', res, { once: true });
+            img.addEventListener('error', res, { once: true });
+          }))),
+          delay(4000),
+        ]);
+      }
+      // Best-effort decode wait for decoding="async" images
+      const asyncImgs = Array.from(document.querySelectorAll('img[decoding="async"]')).filter((img) => img.complete && img.naturalWidth > 0 && typeof img.decode === 'function');
+      if (asyncImgs.length) {
+        await Promise.race([
+          Promise.allSettled(asyncImgs.map((img) => img.decode())),
+          delay(1500),
+        ]);
+      }
+      window.scrollTo(0, 0);
+      await delay(250);
+    });
+  } catch { /* non-fatal on non-HTML or detached pages */ }
+}
+
+async function checkShortlink(url) {
+  const headers = { 'User-Agent': BROWSER_LINK_UA };
+  let hop = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      hop = await fetchWithTimeout(url, { method: 'GET', redirect: 'manual', headers }, 12000);
+      break;
+    } catch (e) {
+      if (attempt === 0) { await sleep(400); continue; }
+      return { url, status: null, error: e?.name === 'AbortError' ? 'timeout' : e?.message || 'network_error', ok: false, isDead: true, isWarn: false, isExternalWarn: false };
+    }
+  }
+  const location = hop.headers.get('location');
+  if (hop.status >= 300 && hop.status < 400 && location) {
+    let targetUrl = null;
+    try { targetUrl = new URL(location, url).toString(); } catch { targetUrl = null; }
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+      return { url, status: hop.status, error: `invalid_location:${location}`, ok: false, isDead: true, isWarn: false, isExternalWarn: false };
+    }
+    // Verify our own /go/* redirect rule works; probe destination strictly as informational
+    try {
+      const dest = await fetchWithTimeout(targetUrl, { method: 'GET', redirect: 'follow', headers }, 12000);
+      if (dest.status >= 200 && dest.status < 400) {
+        return { url, status: hop.status, targetUrl, destStatus: dest.status, error: null, ok: true, isDead: false, isWarn: false, isExternalWarn: false };
+      }
+      return {
+        url, status: hop.status, targetUrl, destStatus: dest.status,
+        error: `redirect_ok_target_${dest.status}`,
+        ok: true, isDead: false, isWarn: false, isExternalWarn: true,
+      };
+    } catch (e) {
+      return {
+        url, status: hop.status, targetUrl, destStatus: null,
+        error: `redirect_ok_target_${e?.name === 'AbortError' ? 'timeout' : 'network'}`,
+        ok: true, isDead: false, isWarn: false, isExternalWarn: true,
+      };
+    }
+  }
+  if (hop.status === 404 || hop.status === 410 || hop.status >= 500) {
+    return { url, status: hop.status, error: 'shortlink_broken', ok: false, isDead: true, isWarn: false, isExternalWarn: false };
+  }
+  return { url, status: hop.status, error: null, ok: hop.status >= 200 && hop.status < 400, isDead: false, isWarn: hop.status === 403 || hop.status === 429, isExternalWarn: false };
+}
+
+async function checkLink(url, cache) {
+  if (cache.has(url)) return cache.get(url);
+  if (GO_SHORTLINK_RE.test(new URL(url).pathname)) {
+    const r = await checkShortlink(url);
+    cache.set(url, r);
+    return r;
+  }
+
+  const headers = { 'User-Agent': BROWSER_LINK_UA };
+  let status = null, error = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      let res = await fetchWithTimeout(url, { method: 'HEAD', redirect: 'follow', headers }, 12000);
+      if (RETRY_GET_STATUSES.has(res.status)) {
+        res = await fetchWithTimeout(url, { method: 'GET', redirect: 'follow', headers }, 12000);
+      }
+      status = res.status;
+      error = null;
+      break;
+    } catch (e) {
+      error = e?.name === 'AbortError' ? 'timeout' : e?.message || 'network_error';
+      if (attempt === 0) await sleep(400);
+    }
+  }
+  const isDead = (status !== null && (status === 404 || status === 410 || status >= 500)) || status === null;
+  const isWarn = status === 403 || status === 429;
+  const r = { url, status, error, ok: !isDead && !isWarn, isDead, isWarn, isExternalWarn: false };
+  cache.set(url, r);
+  return r;
+}
+
+async function gotoWithRetry(page, url, timeoutMs) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await page.goto(url, { waitUntil: 'networkidle', timeout: timeoutMs })
+        .catch(() => page.goto(url, { waitUntil: 'load', timeout: timeoutMs }));
+    } catch (e) {
+      const isTimeout = /Timeout/i.test(String(e?.message || e));
+      if (attempt === 0 && isTimeout) {
+        await sleep(1000);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+async function auditPage(browser, pageUrl, site, defaults, { captureScreenshots, outDir }) {
+  const { ctx: dCtx, blockedUrls } = await newAuditedContext(browser, defaults.desktopViewport, defaults, false);
+  const consoleErrors = [], pageErrors = [], failedRequests = [];
+  const thirdPartyWarnings = [];
+  let status = null, finalUrl = pageUrl, redirected = false, headers = {}, loadError = null;
+  let contentType = '', isHtml = true, isIndexableHtml = true, isClosing = false;
+  let seo = { title: '', titleLength: 0, metaDescription: '', descriptionLength: 0, canonical: '', h1Count: 0, h1Text: '', robots: '' };
+  let brokenImages = [], internalLinks = [], navFooterLinks = [];
+  let desktopShot = null, mobileShot = null;
+
+  const isSelfBlocked = (url) => blockedUrls.has(url) || isBlockedHost(url, defaults.blockedHosts);
+
+  try {
+    const page = await dCtx.newPage();
+    page.on('console', (m) => {
+      if (m.type() !== 'error') return;
+      const text = m.text();
+      const locUrl = m.location()?.url || '';
+      if (locUrl && isSelfBlocked(locUrl)) return;
+      if (defaults.blockedHosts.some((b) => text.includes(b))) return;
+      if (blockedUrls.size > 0 && /Failed to load resource: net::ERR_FAILED/i.test(text) && !locUrl) return;
+      if (locUrl && /^https?:\/\//i.test(locUrl) && !isSameSite(locUrl, site.url)) {
+        thirdPartyWarnings.push({ type: 'console', url: locUrl.slice(0, 200), message: text.slice(0, 200) });
+        return;
+      }
+      consoleErrors.push(text.slice(0, 300));
+    });
+    page.on('pageerror', (e) => pageErrors.push(String(e?.message || e).slice(0, 300)));
+    page.on('requestfailed', (req) => {
+      if (isClosing) return;
+      const url = req.url();
+      const failure = req.failure()?.errorText || 'failed';
+      if (isSelfBlocked(url)) return;
+      if (failure === 'net::ERR_ABORTED' && (BENIGN_ABORT_MEDIA_RE.test(url) || req.resourceType() === 'image' || req.resourceType() === 'media')) return;
+      if (/^https?:\/\//i.test(url) && !isSameSite(url, site.url)) {
+        thirdPartyWarnings.push({ type: 'network', url: url.slice(0, 200), failure });
+        return;
+      }
+      failedRequests.push({ url: url.slice(0, 200), method: req.method(), failure });
+    });
+    page.on('response', (res) => {
+      const url = res.url();
+      if (res.status() < 400 || isSelfBlocked(url)) return;
+      if (/^https?:\/\//i.test(url) && !isSameSite(url, site.url)) {
+        thirdPartyWarnings.push({ type: 'http', url: url.slice(0, 200), status: res.status() });
+        return;
+      }
+      failedRequests.push({ url: url.slice(0, 200), method: res.request().method(), status: res.status() });
+    });
+
+    const res = await gotoWithRetry(page, pageUrl, defaults.navigationTimeoutMs);
+    if (res) {
+      status = res.status();
+      finalUrl = res.url();
+      redirected = normalizeUrl(finalUrl, site.url) !== normalizeUrl(pageUrl, site.url);
+      const rawHeaders = res.headers();
+      contentType = (rawHeaders['content-type'] || '').toLowerCase();
+      headers = secHeaders(rawHeaders);
+    }
+    const pathname = new URL(pageUrl).pathname;
+    const isSpecialPath = GO_SHORTLINK_RE.test(pathname) || /\/404(\/|$)/i.test(pathname);
+    isHtml = (!NON_HTML_EXT_RE.test(pageUrl)) && (!contentType || contentType.includes('text/html'));
+
+    if (isHtml) {
+      await scrollAndSettle(page);
+      const dom = await page.evaluate(() => {
+        const title = (document.title || '').trim();
+        const desc = (document.querySelector('meta[name="description" i]')?.getAttribute('content') || '').trim();
+        const robots = (document.querySelector('meta[name="robots" i]')?.getAttribute('content') || '').trim().toLowerCase();
+        const canonical = (document.querySelector('link[rel="canonical" i]')?.getAttribute('href') || '').trim();
+        const h1s = Array.from(document.querySelectorAll('h1'));
+
+        const isHidden = (el) => {
+          if (typeof el.checkVisibility === 'function') {
+            return !el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true });
+          }
+          const st = window.getComputedStyle(el);
+          return st.display === 'none' || st.visibility === 'hidden';
+        };
+
+        const brokenImgs = Array.from(document.querySelectorAll('img'))
+          .filter((img) => {
+            const src = img.currentSrc || img.getAttribute('src') || '';
+            if (!src || src.startsWith('data:') || src.startsWith('blob:')) return false;
+            if (isHidden(img)) return false;
+            const wAttr = parseInt(img.getAttribute('width') || '', 10);
+            const hAttr = parseInt(img.getAttribute('height') || '', 10);
+            if (wAttr === 1 && hAttr === 1) return false; // tracking pixel
+            return !img.complete || img.naturalWidth === 0;
+          })
+          .map((img) => (img.currentSrc || img.getAttribute('src') || '').slice(0, 200));
+
+        const allA = Array.from(document.querySelectorAll('a[href]')).map((a) => a.getAttribute('href') || '').filter(Boolean);
+        const allAbs = Array.from(document.querySelectorAll('a[href]')).map((a) => a.href).filter(Boolean);
+        const navAbs = Array.from(document.querySelectorAll('header a[href], nav a[href], footer a[href]')).map((a) => a.href).filter(Boolean);
+        return {
+          seo: { title, titleLength: title.length, metaDescription: desc, descriptionLength: desc.length, canonical, h1Count: h1s.length, h1Text: (h1s[0]?.textContent || '').trim().slice(0, 200), robots },
+          brokenImgs, allA, allAbs, navAbs,
+        };
+      });
+      seo = dom.seo;
+      isIndexableHtml = isHtml && !isSpecialPath && !redirected && !/\bnoindex\b/i.test(seo.robots);
+      brokenImages = [...new Set(dom.brokenImgs)];
+      internalLinks = [...new Set(dom.allAbs.filter((h) => isSameSite(h, site.url)).map((h) => normalizeUrl(h, site.url)).filter(Boolean))];
+      navFooterLinks = [...new Set(dom.navAbs.filter((h) => isSameSite(h, site.url)).map((h) => normalizeUrl(h, site.url)).filter(Boolean))];
+    } else {
+      isIndexableHtml = false;
+    }
+
+    if (captureScreenshots && isHtml) {
+      const slug = urlToSlug(pageUrl);
+      await fs.mkdir(path.join(outDir, 'screenshots', site.id, 'desktop'), { recursive: true });
+      desktopShot = `screenshots/${site.id}/desktop/${slug}.jpg`;
+      await page.screenshot({ path: path.join(outDir, desktopShot), fullPage: true, type: 'jpeg', quality: defaults.screenshotQuality || 72 });
+    }
+  } catch (e) { loadError = String(e?.message || e).slice(0, 300); }
+  finally {
+    isClosing = true;
+    await dCtx.close();
+  }
+
+  if (captureScreenshots && isHtml && !loadError) {
+    const { ctx: mCtx } = await newAuditedContext(browser, defaults.mobileViewport, defaults, true);
+    try {
+      const mp = await mCtx.newPage();
+      await gotoWithRetry(mp, pageUrl, defaults.navigationTimeoutMs);
+      await scrollAndSettle(mp);
+      const slug = urlToSlug(pageUrl);
+      await fs.mkdir(path.join(outDir, 'screenshots', site.id, 'mobile'), { recursive: true });
+      mobileShot = `screenshots/${site.id}/mobile/${slug}.jpg`;
+      await mp.screenshot({ path: path.join(outDir, mobileShot), fullPage: true, type: 'jpeg', quality: defaults.screenshotQuality || 72 });
+    } catch { /* recorded as null */ }
+    finally { await mCtx.close(); }
+  }
+
+  return {
+    url: pageUrl, status, finalUrl, redirected, isHtml, isIndexableHtml, contentType, loadError,
+    securityHeaders: headers, seo, brokenImages,
+    consoleErrors: consoleErrors.slice(0, 10),
+    pageErrors: pageErrors.slice(0, 10),
+    failedRequests: failedRequests.slice(0, 15),
+    thirdPartyWarnings: thirdPartyWarnings.slice(0, 15),
+    internalLinks, navFooterLinks,
+    screenshots: { desktop: desktopShot, mobile: mobileShot },
+  };
+}
+
+async function runLighthouse(url, defaults, chromePath) {
+  let chrome = null;
+  try {
+    chrome = await launchChrome({ chromePath, chromeFlags: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'] });
+    const res = await lighthouse(url, {
+      port: chrome.port, output: 'json', logLevel: 'error',
+      onlyCategories: ['performance', 'accessibility', 'best-practices', 'seo'],
+      blockedUrlPatterns: defaults.blockedHosts.map((h) => `*${h}*`),
+      formFactor: 'mobile',
+      screenEmulation: { mobile: true, width: 390, height: 844, deviceScaleFactor: 2, disabled: false },
+    });
+    const lhr = res?.lhr;
+    if (!lhr) return { url, error: 'empty_lhr' };
+    const sc = (c) => typeof lhr.categories?.[c]?.score === 'number' ? Math.round(lhr.categories[c].score * 100) : null;
+    const mt = (id) => lhr.audits?.[id]?.displayValue || null;
+    return {
+      url,
+      scores: { performance: sc('performance'), accessibility: sc('accessibility'), bestPractices: sc('best-practices'), seo: sc('seo') },
+      metrics: { lcp: mt('largest-contentful-paint'), fcp: mt('first-contentful-paint'), cls: mt('cumulative-layout-shift'), tbt: mt('total-blocking-time') },
+    };
+  } catch (e) { return { url, error: String(e?.message || e).slice(0, 200) }; }
+  finally { if (chrome) await chrome.kill(); }
+}
+
+const isMissingSeo = (p) => p.isIndexableHtml && (!p.seo.title || !p.seo.metaDescription || !p.seo.canonical || p.seo.h1Count === 0);
+
+function formatCspLabel(sec) {
+  if (sec.hasCsp) return 'Yes';
+  if (sec.hasCspReportOnly) return 'Report-Only';
+  return 'No';
+}
+
+function buildSummary(report) {
+  const L = [
+    `# Site Audit Report (${report.mode.toUpperCase()})`, '',
+    `- **Timestamp:** ${report.startedAt}`,
+    `- **Duration:** ${report.durationSeconds}s`,
+    `- **Mode:** \`${report.mode}\``,
+    `- **Site Filter:** \`${report.siteFilter}\``,
+    `- **Analytics Blocked (suppressed from errors):** \`${report.blockedHosts.join(', ')}\``, '',
+    '## Overview', '',
+    '| Site | Status | URLs | Shots | 1P Errors | 3P Warn | Broken Imgs | Dead Links | Warn (403/429) | Ext /go Info | Missing SEO | HSTS / CSP |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+  ];
+  for (const s of report.sites) {
+    if (s.status === 'unreachable') { L.push(`| ${s.name} (\`${s.url}\`) | Unreachable (${s.error}) | 0 | 0 | - | - | - | - | - | - | - | - |`); continue; }
+    const x = s.summary;
+    L.push(`| ${s.name} (\`${s.url}\`) | ${x.statusLabel} | ${x.totalUrls} | ${x.screenshotsCaptured} | ${x.consoleAndPageErrors + x.failedRequests} | ${x.thirdPartyWarnings} | ${x.brokenImages} | ${x.deadLinks} | ${x.warnLinks} | ${x.externalWarnLinks} | ${x.missingSeoPages} | ${x.hasHsts ? 'Yes' : 'No'} / ${formatCspLabel(x)} |`);
+  }
+  for (const s of report.sites) {
+    L.push('', `## ${s.name} (\`${s.url}\`)`);
+    if (s.status === 'unreachable') { L.push(`- Unreachable: \`${s.error}\`${s.optional ? ' (optional / not yet launched)' : ''}`); continue; }
+    if (s.lighthouse?.length) {
+      L.push('', '### Lighthouse (Mobile)', '', '| URL | Perf | A11y | Best | SEO | LCP | CLS |', '| --- | ---: | ---: | ---: | ---: | --- | --- |');
+      for (const lh of s.lighthouse) L.push(lh.error ? `| ${lh.url} | err | err | err | err | - | ${lh.error} |` : `| ${lh.url} | ${lh.scores.performance ?? '-'} | ${lh.scores.accessibility ?? '-'} | ${lh.scores.bestPractices ?? '-'} | ${lh.scores.seo ?? '-'} | ${lh.metrics.lcp || '-'} | ${lh.metrics.cls || '-'} |`);
+    }
+    const issues = s.pages.filter((p) => p.loadError || (p.status && p.status >= 400) || p.brokenImages.length || p.consoleErrors.length || p.pageErrors.length || p.failedRequests.length || isMissingSeo(p));
+    if (issues.length) {
+      L.push('', `### Pages With First-Party Findings (${issues.length})`);
+      for (const p of issues.slice(0, 25)) {
+        const f = [];
+        if (p.loadError) f.push(`loadError: ${p.loadError}`);
+        if (p.status && p.status >= 400) f.push(`HTTP ${p.status}`);
+        if (p.consoleErrors.length) f.push(`${p.consoleErrors.length} console errors`);
+        if (p.pageErrors.length) f.push(`${p.pageErrors.length} page errors`);
+        if (p.failedRequests.length) f.push(`${p.failedRequests.length} failed reqs`);
+        if (p.brokenImages.length) f.push(`${p.brokenImages.length} broken imgs`);
+        if (p.isIndexableHtml) {
+          if (!p.seo.title) f.push('missing title');
+          if (!p.seo.metaDescription) f.push('missing meta desc');
+          if (!p.seo.canonical) f.push('missing canonical');
+          if (p.seo.h1Count === 0) f.push('missing H1');
+        }
+        L.push(`- ${p.url} — ${f.join(', ')}`);
+      }
+      if (issues.length > 25) L.push(`- ...and ${issues.length - 25} more in \`report.json\``);
+    } else L.push('', 'No first-party page errors, broken images, or missing SEO tags detected.');
+    if (s.deadLinks?.length) {
+      L.push('', `### Dead Links (404 / 410 / 5xx) (${s.deadLinks.length})`);
+      for (const b of s.deadLinks.slice(0, 20)) L.push(`- ${b.url} (${b.status ?? b.error})`);
+    }
+    if (s.warnLinks?.length) {
+      L.push('', `### Anti-Bot / Rate-Limited Links (403 / 429 — verify in browser) (${s.warnLinks.length})`);
+      for (const b of s.warnLinks.slice(0, 20)) L.push(`- ${b.url} (${b.status})`);
+    }
+    if (s.externalWarnLinks?.length) {
+      L.push('', `### Verified /go/* Redirects — Target Blocked Automated Probe (${s.externalWarnLinks.length})`);
+      for (const b of s.externalWarnLinks.slice(0, 20)) L.push(`- ${b.url} (302 OK → target returned ${b.destStatus ?? 'timeout/network'})`);
+    }
+  }
+  return L.join('\n') + '\n';
+}
+
+async function main() {
+  const args = parseArgs(process.argv);
+  const startedAt = new Date().toISOString(), startMs = Date.now();
+  const cfg = JSON.parse(await fs.readFile(path.resolve(args.sites), 'utf8'));
+  const d = cfg.defaults, outDir = path.resolve(args.out);
+  const deadline = startMs + (d.fullModeMaxMinutes || 18) * 60000;
+
+  const filterRaw = (args.site || 'all').trim().toLowerCase();
+  const selectedSites = (!filterRaw || filterRaw === 'all')
+    ? cfg.sites
+    : cfg.sites.filter((s) =>
+        s.id.toLowerCase().includes(filterRaw) ||
+        s.name.toLowerCase().includes(filterRaw) ||
+        s.url.toLowerCase().includes(filterRaw)
+      );
+  if (!selectedSites.length) throw new Error(`No sites matched --site="${args.site}"`);
+  console.log(`Site filter "${args.site}" -> auditing ${selectedSites.length} site(s): ${selectedSites.map((s) => s.name).join(', ')}`);
+
+  await fs.mkdir(outDir, { recursive: true });
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+  const chromePath = chromium.executablePath(), siteReports = [];
+  try {
+    for (const site of selectedSites) {
+      console.log(`\n=== ${site.name} (${site.url}) [${args.mode}] ===`);
+      let homeRes;
+      try { homeRes = await fetchWithTimeout(site.url, { headers: { 'User-Agent': d.userAgent } }, d.requestTimeoutMs); }
+      catch (e) {
+        const err = e?.name === 'AbortError' ? 'timeout' : e?.cause?.code || e?.message || 'unreachable';
+        console.log(`Unreachable: ${err}`);
+        siteReports.push({ id: site.id, name: site.name, url: site.url, optional: Boolean(site.optional), status: 'unreachable', error: String(err), pages: [], deadLinks: [], warnLinks: [], externalWarnLinks: [], lighthouse: [] });
+        continue;
+      }
+      const homeNorm = normalizeUrl(homeRes.url || site.url, site.url) || normalizeUrl(site.url, site.url);
+      const homeSec = secHeaders(Object.fromEntries(homeRes.headers.entries()));
+      const disc = await discoverSitemaps(site, d);
+      if (!disc.has(homeNorm)) disc.set(homeNorm, { url: homeNorm, lastmod: null, source: 'home' });
+
+      const homeAudit = await auditPage(browser, homeNorm, site, d, { captureScreenshots: true, outDir });
+      const navSet = new Set([homeNorm, ...homeAudit.navFooterLinks]);
+      for (const u of homeAudit.navFooterLinks) {
+        const ex = disc.get(u);
+        if (ex) ex.source = ex.source.includes('nav') ? ex.source : `${ex.source}+nav`;
+        else disc.set(u, { url: u, lastmod: null, source: 'nav' });
+      }
+      const entries = Array.from(disc.values());
+      const recent = entries.filter((e) => e.lastmod).sort((a, b) => (b.lastmod > a.lastmod ? 1 : -1)).slice(0, d.maxRecentPagesPerSite || 8).map((e) => e.url);
+      const allUrls = entries.map((e) => e.url).slice(0, d.maxUrlsPerSite || 200);
+      const shots = new Set(args.mode === 'full' ? allUrls : [homeNorm, ...navSet, ...recent]);
+
+      const rest = await runPool(allUrls.filter((u) => u !== homeNorm), d.concurrency || 3, (u) =>
+        auditPage(browser, u, site, d, { captureScreenshots: shots.has(u) && (args.mode === 'daily' || Date.now() < deadline), outDir }));
+      const pages = [homeAudit, ...rest];
+
+      const audited = new Set(pages.map((p) => normalizeUrl(p.url, site.url)));
+      const extra = new Set();
+      for (const p of pages) for (const l of p.internalLinks) if (!audited.has(l)) extra.add(l);
+      const cache = new Map();
+      const extraChecks = await runPool(Array.from(extra).slice(0, 100), 5, (l) => checkLink(l, cache));
+
+      const deadLinks = [
+        ...pages.filter((p) => p.status !== null && (p.status === 404 || p.status === 410 || p.status >= 500)).map((p) => ({ url: p.url, status: p.status, error: null })),
+        ...extraChecks.filter((c) => c.isDead).map((c) => ({ url: c.url, status: c.status, error: c.error })),
+      ];
+      const warnLinks = [
+        ...pages.filter((p) => p.status === 403 || p.status === 429).map((p) => ({ url: p.url, status: p.status, error: null })),
+        ...extraChecks.filter((c) => c.isWarn).map((c) => ({ url: c.url, status: c.status, error: null })),
+      ];
+      const externalWarnLinks = extraChecks.filter((c) => c.isExternalWarn).map((c) => ({
+        url: c.url, status: c.status, targetUrl: c.targetUrl, destStatus: c.destStatus, error: c.error,
+      }));
+
+      const lhResults = [];
+      if (args.mode === 'full' && Date.now() < deadline) {
+        const targets = [...new Set([homeNorm, ...navSet, ...recent])].slice(0, d.maxLighthousePagesPerSite || 6);
+        for (const u of targets) { if (Date.now() >= deadline) break; lhResults.push(await runLighthouse(u, d, chromePath)); }
+      }
+
+      siteReports.push({
+        id: site.id, name: site.name, url: site.url, optional: Boolean(site.optional), status: 'ok',
+        summary: {
+          statusLabel: homeRes.status >= 200 && homeRes.status < 400 ? `OK (${homeRes.status})` : `HTTP ${homeRes.status}`,
+          totalUrls: pages.length,
+          screenshotsCaptured: pages.reduce((a, p) => a + (p.screenshots.desktop ? 1 : 0) + (p.screenshots.mobile ? 1 : 0), 0),
+          consoleAndPageErrors: pages.reduce((a, p) => a + p.consoleErrors.length + p.pageErrors.length, 0),
+          failedRequests: pages.reduce((a, p) => a + p.failedRequests.length, 0),
+          thirdPartyWarnings: pages.reduce((a, p) => a + p.thirdPartyWarnings.length, 0),
+          brokenImages: pages.reduce((a, p) => a + p.brokenImages.length, 0),
+          deadLinks: deadLinks.length,
+          warnLinks: warnLinks.length,
+          externalWarnLinks: externalWarnLinks.length,
+          missingSeoPages: pages.filter(isMissingSeo).length,
+          hasHsts: Boolean(homeSec.strictTransportSecurity),
+          hasCsp: Boolean(homeSec.contentSecurityPolicy),
+          hasCspReportOnly: Boolean(homeSec.contentSecurityPolicyReportOnly),
+          securityHeaders: homeSec,
+        },
+        pages: pages.map(({ internalLinks: _i, navFooterLinks: _n, ...r }) => r),
+        deadLinks,
+        warnLinks,
+        externalWarnLinks,
+        lighthouse: lhResults,
+      });
+    }
+  } finally { await browser.close(); }
+
+  const report = { mode: args.mode, siteFilter: args.site || 'all', startedAt, durationSeconds: Math.round((Date.now() - startMs) / 1000), blockedHosts: d.blockedHosts, sites: siteReports };
+  await fs.writeFile(path.join(outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
+  await fs.writeFile(path.join(outDir, 'summary.md'), buildSummary(report), 'utf8');
+  console.log(`Done in ${report.durationSeconds}s -> ${outDir}`);
+}
+
+main().catch((err) => { console.error('Fatal audit error:', err); process.exit(1); });

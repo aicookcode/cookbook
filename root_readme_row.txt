@@ -1,0 +1,1 @@
+| 2026-12-25 | [Playwright + Lighthouse 全站自动化体检：GitHub Actions + Google Drive 实战](https://aicookcode.com/articles/playwright-site-audit/) | [2026-12-site-audit-playwright](https://github.com/aicookcode/cookbook/tree/main/2026-12-site-audit-playwright) |
