@@ -1,0 +1,52 @@
+{
+  "defaults": {
+    "userAgent": "SiteAuditBot/1.0 (+https://example.com)",
+    "blockedHosts": [
+      "google-analytics.com",
+      "googletagmanager.com",
+      "analytics.google.com",
+      "doubleclick.net",
+      "stats.g.doubleclick.net",
+      "region1.google-analytics.com"
+    ],
+    "desktopViewport": {
+      "width": 1440,
+      "height": 900
+    },
+    "mobileViewport": {
+      "width": 390,
+      "height": 844
+    },
+    "requestTimeoutMs": 20000,
+    "navigationTimeoutMs": 30000,
+    "concurrency": 3,
+    "maxRecentPagesPerSite": 8,
+    "maxUrlsPerSite": 200,
+    "maxLighthousePagesPerSite": 6,
+    "fullModeMaxMinutes": 18,
+    "screenshotQuality": 72
+  },
+  "sites": [
+    {
+      "id": "main-site",
+      "name": "Example Main Site",
+      "url": "https://example.com",
+      "sitemaps": ["/sitemap.xml", "/sitemap-index.xml"],
+      "optional": false
+    },
+    {
+      "id": "docs-site",
+      "name": "Example Docs",
+      "url": "https://docs.example.com",
+      "sitemaps": ["/sitemap.xml", "/sitemap-index.xml"],
+      "optional": false
+    },
+    {
+      "id": "beta-site",
+      "name": "Example Beta (Optional)",
+      "url": "https://beta.example.com",
+      "sitemaps": ["/sitemap.xml", "/sitemap-index.xml"],
+      "optional": true
+    }
+  ]
+}
