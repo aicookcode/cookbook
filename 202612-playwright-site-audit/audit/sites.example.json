@@ -1,0 +1,32 @@
+{
+  "sites": [
+    {
+      "id": "example-blog",
+      "name": "Example Blog",
+      "url": "https://example-a.com",
+      "optional": false,
+      "maxUrls": 60
+    },
+    {
+      "id": "example-app",
+      "name": "Example Web App",
+      "url": "https://example-b.com",
+      "optional": false,
+      "maxUrls": 150
+    },
+    {
+      "id": "example-cn",
+      "name": "Example CN Site",
+      "url": "https://www.example-c.top",
+      "optional": false,
+      "maxUrls": 150
+    },
+    {
+      "id": "upcoming-site",
+      "name": "Upcoming Site",
+      "url": "https://upcoming.example.com",
+      "optional": true,
+      "maxUrls": 50
+    }
+  ]
+}

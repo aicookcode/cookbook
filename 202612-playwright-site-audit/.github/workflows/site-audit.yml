@@ -1,0 +1,88 @@
+name: Site Audit (Playwright + Lighthouse)
+
+on:
+  schedule:
+    # Daily lightweight audit (UTC 15:00 = PST 07:00 / PDT 08:00 / Beijing 23:00)
+    - cron: "0 15 * * *"
+    # Weekly full audit with all-page screenshots + mobile Lighthouse (Sunday UTC 16:00)
+    - cron: "0 16 * * 0"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Audit mode"
+        type: choice
+        options:
+          - daily
+          - full
+        default: daily
+      site:
+        description: "Optional site id, name, or domain substring (default: all)"
+        required: false
+        default: "all"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: audit/package.json
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Playwright & audit dependencies
+        working-directory: audit
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Install Google Drive upload dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install google-api-python-client google-auth
+
+      - name: Run site audit
+        working-directory: audit
+        env:
+          AUDIT_MODE: ${{ github.event_name == 'schedule' && (github.event.schedule == '0 16 * * 0' && 'full' || 'daily') || inputs.mode }}
+          ONLY_SITE: ${{ github.event_name == 'workflow_dispatch' && inputs.site || 'all' }}
+          SITES_CONFIG_PATH: "sites.json"
+        run: |
+          if [ ! -f sites.json ]; then
+            cp sites.example.json sites.json
+          fi
+          node run_audit.mjs --mode "$AUDIT_MODE" --site "$ONLY_SITE"
+
+      - name: Upload GitHub Actions Artifact (7-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-audit-${{ github.run_id }}
+          path: audit/out/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Sync reports to Google Drive (drive.file scope)
+        if: always() && env.GOOGLE_REFRESH_TOKEN != ''
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          DRIVE_ROOT_FOLDER_NAME: ${{ vars.DRIVE_ROOT_FOLDER_NAME || '网站全站体检报告' }}
+          AUDIT_MODE: ${{ github.event_name == 'schedule' && (github.event.schedule == '0 16 * * 0' && 'full' || 'daily') || inputs.mode }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RETENTION_DAYS: "7"
+        run: python audit/upload_to_drive.py
