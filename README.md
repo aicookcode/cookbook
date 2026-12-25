@@ -20,7 +20,7 @@ cookbook/
 
 | 日期 | 文章标题 | 目录 |
 | --- | --- | --- |
-| 2026-12-25 | [Playwright 多站点全站体检：GitHub Actions 自动化实战](https://aicookcode.com/articles/playwright-site-audit/) | [202612-playwright-site-audit](https://github.com/aicookcode/cookbook/tree/main/202612-playwright-site-audit) |
+| 2026-12-25 | [Playwright 多站点全站体检：GitHub Actions 自动化实战](https://aicookcode.com/articles/playwright-site-audit/) | [2026-12-playwright-site-audit](https://github.com/aicookcode/cookbook/tree/main/2026-12-playwright-site-audit) |
 | 2026-12-20 | [GSC 与 GA4 自动化监控：GitHub Actions + Google Sheets 实战](https://aicookcode.com/articles/gsc-ga4-automation/) | [2026-12-gsc-ga4-automation](https://github.com/aicookcode/cookbook/tree/main/2026-12-gsc-ga4-automation) |
 
 ## 使用说明

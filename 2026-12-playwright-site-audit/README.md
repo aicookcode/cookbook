@@ -4,7 +4,7 @@
 
 > 配套详细实战教程与踩坑复盘：[`https://aicookcode.com/articles/playwright-site-audit/`](https://aicookcode.com/articles/playwright-site-audit/)
 >
-> **单独下载本目录**：可直接在 [downloadgit](https://downgit.github.io/#/home) 输入本目录地址 `https://github.com/aicookcode/cookbook/tree/main/202612-playwright-site-audit` 下载。
+> **单独下载本目录**：可直接在 [downloadgit](https://downgit.github.io/#/home) 输入本目录地址 `https://github.com/aicookcode/cookbook/tree/main/2026-12-playwright-site-audit` 下载。
 
 ## 安全提醒（必读）
 
@@ -14,7 +14,7 @@
 ## 目录结构
 
 ```text
-202612-playwright-site-audit/
+2026-12-playwright-site-audit/
 ├── README.md
 ├── .github/workflows/
 │   └── site-audit.yml          # daily / full 分级调度 + --site 单站复测
@@ -28,7 +28,7 @@
 ## 内置去噪机制（避免无效报警疲劳）
 
 1. **懒加载图片不再误报**：截图与统计破图前分段滚动整页，过滤隐藏祖先（`el.getClientRects().length > 0`），对可见图带超时保护等待 `img.decode()`，仅将 `complete && naturalWidth === 0` 记为破图，并跳过 `data:` / `blob:` 及 `1×1` 追踪像素。
-2. **精确剔除自拦截统计噪声**：自动拦截 GA4 / GTM / doubleclick 等域名避免污染真实流量，同时只排除被主动拦截的 URL，并忽略良性 `net::ERR_ABORTED`。
+2. **精确剔除自拦截统计噪声**：自动拦截 `google-analytics.com`、`googletagmanager.com`、`analytics.google.com`、`doubleclick.net` 等域名避免污染真实流量，同时只排除被主动拦截的 URL，并忽略良性 `net::ERR_ABORTED`。
 3. **1P / 3P 报错分离**：第一方站点报错记入 `1P Errors`，第三方广告/统计组件异常记入 `3P Warn`，每天扫一眼汇总表只需 10 秒。
 4. **仅对真实 HTML 做 SEO 校验**：自动排除 `.xml` / `.rss` / `.json` / `.txt` / `.pdf`、`/go/*`、`/404` 及 `noindex` 页面。
 5. **联盟短链 `/go/*` 防误报**：先用 `redirect: 'manual'` 校验本站 `301/302` 与 `Location`，并对目标站探测补齐 `HEAD 404` → 桌面 UA `GET` 回退；第三方防爬虫 `403/429/404` 单独归入 `Ext /go Info`。
@@ -42,9 +42,9 @@
 
 ### 2. 准备最小权限 OAuth 2.0 凭据
 
-在 Google Cloud Console 的现有 `In production` OAuth 2.0 凭据上新增 **`https://www.googleapis.com/auth/drive.file`** 权限（不要开通全量 `drive` 权限）。`drive.file` 仅允许脚本读写它自己创建的目录和文件，**无需硬编码 Folder ID**。
+在 Google Cloud Console 的现有 `In production` OAuth 2.0 凭据上新增 **`https://www.googleapis.com/auth/drive.file`** 权限（不要开通全量 `drive` 权限）。若与 GSC/GA4 监控共用同一个 Refresh Token，可与 `analytics.readonly`、`webmasters.readonly`、`spreadsheets` 合并签发。`drive.file` 仅允许脚本读写它自己创建的目录和文件，**无需硬编码 Folder ID**。
 
-> 注意：不要提前在 Google Drive 网页端手动新建同名报告文件夹——`drive.file` 只能看到由同一 OAuth Client ID 创建的目录，交由脚本首次运行时自动创建即可。
+> 注意：不要提前在 Google Drive 网页端手动新建同名报告文件夹——`drive.file` 只能看到由同一 OAuth Client ID 创建的目录，交由脚本首次运行时自动创建根目录 **`网站全站体检报告`** 即可。
 
 在 GitHub 仓库的 **Settings → Secrets and variables → Actions → New repository secret** 中配置以下 3 个 Secrets：
 
@@ -73,10 +73,10 @@ cd audit
 npm install
 npx playwright install chromium
 
-# 全量跑 daily
+# 全量跑 daily（默认读取 sites.json，报告输出至 out/）
 node run_audit.mjs --mode daily
 
-# 调试期仅复测单个站点（约 1 分钟）
+# 调试期仅复测单个站点（约 1 分钟；也可用 SITES_CONFIG_PATH 指定其他配置路径）
 node run_audit.mjs --mode daily --site example-a.com
 ```
 
@@ -84,8 +84,8 @@ node run_audit.mjs --mode daily --site example-a.com
 
 - **每日 `daily`**：`0 15 * * *`（UTC 15:00 = 北京时间 23:00）
 - **每周 `full`**：`0 16 * * 0`（每周日 UTC 16:00，增加全量截图与移动端 Lighthouse）
-- **手动 `workflow_dispatch`**：支持选择 `mode`（`daily` / `full`）并传入 `site` 参数做单站快速复测（2–3 分钟出结果）
-- **7 天滚动保留**：GitHub Artifact (`retention-days: 7`) 与 Google Drive 历史子目录均自动清理 7 天前文件。
+- **手动触发与单站复测**：打开 **Actions → Site Audit (Playwright + Lighthouse) → Run workflow**，选择 `mode`（`daily` / `full`）并传入 `site` 参数即可单站快速复测（2–3 分钟出结果）。
+- **报告查看与 7 天滚动保留**：Run 页面可查看内联 `summary.md` 总览表；GitHub Artifact（`retention-days: 7`）与 Google Drive 历史子目录均自动清理 7 天前文件。
 
 ## 相关链接
 
